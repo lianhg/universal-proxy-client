@@ -120,13 +120,22 @@ t('清空节点需二次确认，且确认态有视觉区分', () => {
   assert.ok(!/@click="store\.clearAll\(\)"/.test(proxyList), '仍有裸清空按钮');
 });
 
-t('节点缓存做字段级校验，脏节点不带病启动', () => {
-  assert.match(store, /function validCachedNode/, '无校验函数');
-  const body = store.slice(store.indexOf('function validCachedNode'), store.indexOf('watch([nodes'));
-  for (const field of ['issues', 'lossless', 'kernels', 'extras', 'raw', 'source']) {
-    assert.ok(body.includes(`o.${field}`), `未校验字段 ${field}`);
+t('节点缓存做字段级校验：核心字段缺失才丢弃，次要字段修复补默认值', () => {
+  assert.match(store, /function repairCachedNode/, '无修复函数（validCachedNode 已废弃：它把缺新字段的旧缓存整条丢弃，且 deep watch 立即回写导致永久丢失）');
+  const body = store.slice(store.indexOf('function repairCachedNode'), store.indexOf('watch([nodes'));
+  for (const field of ['id', 'name', 'protocol', 'server', 'port']) {
+    assert.ok(body.includes(`o.${field}`), `核心字段 ${field} 未校验`);
   }
-  assert.match(body, /\.filter\(validCachedNode\)/, '未过滤脏节点');
+  for (const field of ['issues', 'lossless', 'kernels', 'extras', 'raw', 'source']) {
+    assert.ok(body.includes(`o.${field}`), `次要字段 ${field} 未做修复判定`);
+  }
+  assert.doesNotMatch(body, /\.filter\(validCachedNode\)/, '不得再用丢弃式过滤（会连锁清空缓存）');
+});
+t('缓存加载失败禁止回写 + 备份键存在，防坏写覆盖', () => {
+  assert.match(store, /cacheLoadFailed/, '无加载失败标志');
+  assert.match(store, /DATA_BAK_KEY/, '无备份键');
+  const watchBody = store.slice(store.indexOf('watch([nodes'), store.length);
+  assert.match(watchBody, /if \(cacheLoadFailed\)/, '回写未拦加载失败场景');
 });
 
 /* ── 测试链 ── */

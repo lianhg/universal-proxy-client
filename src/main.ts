@@ -44,6 +44,17 @@ log(`--- app start --- electron=${process.versions.electron} node=${process.vers
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 
+/* ---------------------------------------------------------------- 单实例锁
+ * 托盘化之后窗口常驻后台，再次双击图标时必须唤起已有窗口而不是再起一个进程——
+ * 两个实例共用同一份 userData，会抢 Local Storage 的 LevelDB 锁：
+ * 轻则启动变慢（锁恢复），重则读不到缓存，表现为「上次的节点信息时有时无」。 */
+if (!app.requestSingleInstanceLock()) {
+  log('another instance is running; second instance quits')
+  app.quit()
+} else {
+  app.on('second-instance', () => showMainWindow())
+}
+
 /* ---------------------------------------------------------------- 系统托盘
  * 最小化 / 关闭都隐藏到托盘（右下角），点托盘图标恢复——
  * 代理客户端常驻后台是刚需：误点 X 不该把代理断掉。

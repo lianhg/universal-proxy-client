@@ -69,43 +69,95 @@ export const useAppStore = defineStore('app', () => {
 
   /* ───────── 本地持久化：节点与订阅刷新后不丢（自动更新的前提） ───────── */
   const DATA_KEY = 'upc.data.v1'
-  /** 只认结构完整的节点。UI 直接读 n.issues.some / n.kernels.includes / n.extras，
-   *  旧版本或手工改坏的缓存里若缺这些字段，首页 computed 会抛错导致整页白屏。
-   *  与 geo 缓存、首页布局缓存一样做字段级校验，脏节点宁可丢弃也不带病启动。 */
-  function validCachedNode(n: unknown): n is UnifiedNode {
-    if (!n || typeof n !== 'object') return false
+  /** 缓存备份键：每次成功加载后快照一份；加载失败/为空时可从备份恢复，防止坏写覆盖 */
+  const DATA_BAK_KEY = 'upc.data.v1.bak'
+  /** 结构修复：旧版本缓存缺新字段（lossless/kernels/extras…）时补默认值而不是丢弃。
+   *  此前「宁可丢弃」有个致命连锁：丢弃后 deep watch 立刻把过滤后的列表写回缓存，
+   *  升级一次就永久丢一批节点。核心字段（id/name/protocol/server/port）坏了才丢弃。 */
+  function repairCachedNode(n: unknown): UnifiedNode | null {
+    if (!n || typeof n !== 'object') return null
     const o = n as Record<string, unknown>
-    return typeof o.id === 'string' && typeof o.name === 'string'
-      && typeof o.protocol === 'string' && typeof o.server === 'string'
-      && typeof o.port === 'number' && Number.isFinite(o.port)
-      && Array.isArray(o.issues) && typeof o.lossless === 'boolean'
-      && Array.isArray(o.kernels) && Array.isArray(o.extras)
-      && typeof o.raw === 'string' && typeof o.source === 'string'
+    // 核心标识字段缺失 → 无法在界面上使用，只能丢弃
+    if (typeof o.id !== 'string' || !o.id
+      || typeof o.name !== 'string' || typeof o.protocol !== 'string'
+      || typeof o.server !== 'string'
+      || typeof o.port !== 'number' || !Number.isFinite(o.port)) return null
+    const node = n as UnifiedNode
+    if (!Array.isArray(o.issues)) node.issues = []
+    if (typeof o.lossless !== 'boolean') node.lossless = true
+    if (!Array.isArray(o.kernels)) node.kernels = []
+    if (!o.extras || typeof o.extras !== 'object' || Array.isArray(o.extras)) node.extras = {}
+    if (typeof o.raw !== 'string') node.raw = ''
+    if (typeof o.source !== 'string') node.source = 'repaired-cache'
+    return node
   }
+  let cacheLoadFailed = false
   try {
     const raw = localStorage.getItem(DATA_KEY)
-    if (raw) {
-      const saved = JSON.parse(raw) as { nodes?: unknown; subscriptions?: unknown }
-      if (Array.isArray(saved.nodes)) {
-        const kept = saved.nodes.filter(validCachedNode)
-        if (kept.length !== saved.nodes.length) {
-          console.warn(`[store] 本地缓存有 ${saved.nodes.length - kept.length} 个结构不完整的节点，已跳过以防界面崩溃`)
-        }
-        nodes.value = kept
-      }
-      if (Array.isArray(saved.subscriptions)) {
-        const subs = saved.subscriptions.filter((s: unknown): s is Subscription =>
-          !!s && typeof s === 'object'
-          && typeof (s as Subscription).id === 'string'
-          && typeof (s as Subscription).url === 'string'
-          && Array.isArray((s as Subscription).proxies))
-        subscriptions.value = subs
+    let effectiveRaw = raw
+    if (!raw) {
+      // 主缓存丢失（实例互踩/坏写覆盖）：从备份恢复
+      const bak = localStorage.getItem(DATA_BAK_KEY)
+      if (bak) {
+        console.warn('[store] 主节点缓存丢失，已从备份恢复')
+        effectiveRaw = bak
+        try { localStorage.setItem(DATA_KEY, bak) } catch { /* 恢复失败不阻断启动 */ }
       }
     }
-  } catch { /* 数据损坏 / 存储不可用时忽略，不阻断启动 */ }
+    if (effectiveRaw) {
+      try {
+        const saved = JSON.parse(effectiveRaw) as { nodes?: unknown; subscriptions?: unknown }
+        if (Array.isArray(saved.nodes)) {
+          const repaired: UnifiedNode[] = []
+          let dropped = 0
+          for (const n of saved.nodes) {
+            const r = repairCachedNode(n)
+            if (r) repaired.push(r)
+            else dropped++
+          }
+          if (dropped > 0 || repaired.length !== saved.nodes.length) {
+            console.warn(`[store] 本地缓存有 ${dropped} 个核心字段损坏的节点，已跳过以防界面崩溃`)
+          }
+          nodes.value = repaired
+        }
+        if (Array.isArray(saved.subscriptions)) {
+          const subs = saved.subscriptions.filter((s: unknown): s is Subscription =>
+            !!s && typeof s === 'object'
+            && typeof (s as Subscription).id === 'string'
+            && typeof (s as Subscription).url === 'string'
+            && Array.isArray((s as Subscription).proxies))
+          subscriptions.value = subs
+        }
+        // 加载成功后快照备份（下次坏写覆盖/实例互踩时可恢复）
+        try { localStorage.setItem(DATA_BAK_KEY, effectiveRaw) } catch { /* 备份失败不影响使用 */ }
+      } catch {
+        // JSON 损坏：主缓存不可信，尝试备份恢复一次
+        const bak = localStorage.getItem(DATA_BAK_KEY)
+        if (bak && bak !== effectiveRaw) {
+          try {
+            const saved = JSON.parse(bak) as { nodes?: unknown; subscriptions?: unknown }
+            if (Array.isArray(saved.nodes)) nodes.value = saved.nodes.filter((n): n is UnifiedNode => !!repairCachedNode(n))
+            if (Array.isArray(saved.subscriptions)) subscriptions.value = saved.subscriptions as Subscription[]
+            console.warn('[store] 主缓存 JSON 损坏，已从备份恢复节点数据')
+          } catch { cacheLoadFailed = true }
+        } else cacheLoadFailed = true
+        console.warn('[store] 节点缓存解析失败', cacheLoadFailed ? '且备份不可用' : '，已用备份')
+      }
+    }
+  } catch { /* 存储不可用时忽略，不阻断启动 */ cacheLoadFailed = true }
+  let saveTimer: ReturnType<typeof setTimeout> | undefined
   watch([nodes, subscriptions], () => {
-    try { localStorage.setItem(DATA_KEY, JSON.stringify({ nodes: nodes.value, subscriptions: subscriptions.value })) }
-    catch { /* 存储不可用不影响本次会话 */ }
+    if (cacheLoadFailed) {
+      // 缓存加载失败时禁止回写：现在写回很可能是「空列表覆盖掉还有救的旧数据」
+      return
+    }
+    // 防抖 500ms：测速/体检时每个节点的延迟更新都改数组，全量序列化每个变化都跑一次
+    // 会在节点多时拖慢界面；合并成一次写，丢失窗口极小且还有备份兜底
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem(DATA_KEY, JSON.stringify({ nodes: nodes.value, subscriptions: subscriptions.value })) }
+      catch { /* 存储不可用不影响本次会话 */ }
+    }, 500)
   }, { deep: true })
 
   /* ───────── 内核运行层（真实状态，与下方演示指标严格区分） ───────── */
