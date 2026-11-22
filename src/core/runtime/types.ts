@@ -19,6 +19,8 @@ export interface RuntimeSettings {
   httpPort: number;
   listenAddress: string;
   mode: RuntimeMode;
+  /** 系统代理方式：pac = 智能分流（国内域名/私网直连，客户端关闭不影响国内访问）；global = 全局（所有浏览器流量进代理端口） */
+  proxyMode: 'global' | 'pac';
   logLevel: LogLevel;
   /** 是否把 DNS 交给内核处理，防止 DNS 泄漏 */
   dnsEnabled: boolean;
@@ -53,6 +55,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   httpPort: 21809,
   listenAddress: '127.0.0.1',
   mode: 'system-proxy',
+  proxyMode: 'pac',
   logLevel: 'warn',
   dnsEnabled: true,
   dnsServers: ['223.5.5.5', '119.29.29.29', '8.8.8.8'],
@@ -96,6 +99,7 @@ export function mergeRuntimeSettings(input?: Partial<RuntimeSettings>): RuntimeS
     ...base,
     ...input,
     tun: { ...base.tun, ...(input.tun ?? {}) },
+    proxyMode: input.proxyMode === 'global' ? 'global' : 'pac',
     dnsServers: input.dnsServers?.length ? [...input.dnsServers] : [...base.dnsServers],
     binaryPaths: { ...base.binaryPaths, ...(input.binaryPaths ?? {}) },
   };

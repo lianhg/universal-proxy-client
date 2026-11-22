@@ -136,3 +136,58 @@ export function manualProxyHint(platform: string, server: string): string {
   }
   return `当前版本未实现 Linux 桌面环境自动设置系统代理。请手动设置 http_proxy / https_proxy / all_proxy 为 ${server}。`;
 }
+
+/* ───────────────────────── PAC 智能分流模式 ─────────────────────────
+ * 全局模式的死穴：ProxyEnable=1 指向客户端端口，客户端一关端口就死，
+ * 浏览器所有流量（含国内站、网盘下载）全部失败——「不开代理就没网」。
+ * PAC 模式把「谁走代理」的判断交给浏览器：
+ *   国内域名 / 私网地址 → DIRECT（不经代理端口，客户端关不关都能访问）
+ *   其余 → PROXY 127.0.0.1:端口，兜底再 DIRECT（代理死了也不断网）
+ */
+
+/** 生成 PAC 脚本（纯字符串逻辑，便于测试）。PAC 运行在 JScript 5.8（ES3），
+ *  禁用 endsWith / includes / 箭头函数 / 正则 flags，只用 PAC 内建函数。 */
+export function buildPacScript(server: string, directSuffixes: ReadonlyArray<string>): string {
+  const list = directSuffixes.map(s => `    '${s.toLowerCase().replace(/'/g, '')}',`).join('\n');
+  return `// 自动生成：万能代理客户端（PAC 智能分流）——本文件会被覆盖，勿手改
+function FindProxyForURL(url, host) {
+  host = String(host).toLowerCase();
+  if (isPlainHostName(host)) return 'DIRECT';
+  // IPv4 字面量：私网 / 回环直连（isInNet 只对 IP 字面量调用，避免 PAC 内做 DNS 解析拖慢）
+  if (/^[0-9.]+$/.test(host)) {
+    if (isInNet(host, '127.0.0.0', '255.0.0.0')) return 'DIRECT';
+    if (isInNet(host, '10.0.0.0', '255.0.0.0')) return 'DIRECT';
+    if (isInNet(host, '192.168.0.0', '255.255.0.0')) return 'DIRECT';
+    if (isInNet(host, '172.16.0.0', '255.240.0.0')) return 'DIRECT';
+    if (isInNet(host, '169.254.0.0', '255.255.0.0')) return 'DIRECT';
+    return 'DIRECT';
+  }
+  var direct = [
+${list}
+  ];
+  for (var i = 0; i < direct.length; i++) {
+    if (dnsDomainIs(host, direct[i])) return 'DIRECT';
+  }
+  // 兜底 DIRECT：代理不在线时国外站也回落直连，宁可超时也不整个断网
+  return 'PROXY ${server.replace(/'/g, '')}; DIRECT';
+}
+`;
+}
+
+/** PAC 模式写入脚本：AutoConfigURL 指向 PAC 文件，关闭全局 ProxyServer */
+export function applySystemPacScript(platform: string, pacUrl: string): ProxyScript | null {
+  if (!platform.startsWith('win')) return null;
+  return {
+    platform,
+    description: `启用 PAC 智能分流 → ${pacUrl}`,
+    script: `
+$ErrorActionPreference = 'Stop'
+$p = '${REG_PATH}'
+Set-ItemProperty -Path $p -Name ProxyEnable -Value 0 -Type DWord
+Set-ItemProperty -Path $p -Name AutoConfigURL -Value '${pacUrl.replace(/'/g, "''")}' -Type String
+Remove-ItemProperty -Path $p -Name ProxyServer -ErrorAction SilentlyContinue
+${REFRESH}
+Write-Output 'OK'
+`.trim(),
+  };
+}

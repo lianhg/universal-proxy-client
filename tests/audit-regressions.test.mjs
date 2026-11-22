@@ -36,7 +36,7 @@ const pkg = JSON.parse(read('package.json'));
 t('读快照成功即置 proxyDirty，不依赖 applied', () => {
   const body = manager.slice(manager.indexOf('if (settings.mode === \'system-proxy\')'), manager.indexOf('} else if (isTun)'));
   assert.match(body, /this\.proxyDirty = true/, 'apply 前未置 proxyDirty');
-  assert.ok(body.indexOf('this.proxyDirty = true') < body.indexOf('runPS(apply.script'), '必须在 apply 之前置位');
+  assert.ok(body.indexOf('this.proxyDirty = true') < body.indexOf('applySystemProxyWithMode'), '必须在 apply（applySystemProxyWithMode）之前置位');
 });
 
 t('restoreProxy 以 proxyDirty 为准而非 applied，且失败不清快照', () => {

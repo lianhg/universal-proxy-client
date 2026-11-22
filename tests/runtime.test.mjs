@@ -287,6 +287,32 @@ t('三内核启动参数正确', () => {
   assert.deepEqual(T.KERNEL_BIN_NAMES.mihomo.runArgs('c.yaml', 'd'), ['-f', 'c.yaml', '-d', 'd']);
 });
 
+/* ───────── PAC 智能分流 ───────── */
+
+t('PAC 脚本：国内域名全量直连 + 私网 IP 直连 + 兜底回落 DIRECT', () => {
+  const pac = SP.buildPacScript('127.0.0.1:21812', ['taobao.com', 'baidu.com', 'xueqiu.com']);
+  assert.ok(pac.includes('function FindProxyForURL'), '必须有 PAC 入口函数');
+  assert.ok(pac.includes("'taobao.com',"), '国内域名必须进直连清单');
+  assert.ok(pac.includes("dnsDomainIs(host, direct[i])"), '清单匹配必须用 dnsDomainIs');
+  assert.ok(pac.includes('isPlainHostName'), '纯主机名必须直连');
+  assert.ok(pac.includes("isInNet(host, '192.168.0.0'"), '私网 IP 必须直连');
+  assert.ok(pac.includes('PROXY 127.0.0.1:21812; DIRECT'), '兜底必须回落 DIRECT，代理死了不断网');
+  assert.ok(!pac.includes('=>'), 'PAC 运行在 JScript(ES3)，不能用箭头函数');
+  assert.ok(!pac.includes('.endsWith'), '不能用 ES5+ 的 endsWith');
+});
+t('PAC 写入脚本：AutoConfigURL 指向 PAC + 关闭全局 ProxyServer', () => {
+  const s = SP.applySystemPacScript('win32', 'file:///C:/Users/x/pac.js');
+  assert.ok(s.script.includes("AutoConfigURL -Value 'file:///C:/Users/x/pac.js'"), '必须写入 AutoConfigURL');
+  assert.ok(s.script.includes('ProxyEnable -Value 0'), '必须关闭全局代理开关');
+  assert.ok(s.script.includes('Remove-ItemProperty -Path $p -Name ProxyServer'), '必须清掉全局代理地址');
+  assert.equal(SP.applySystemPacScript('darwin', 'x'), null, '非 Windows 不支持');
+});
+t('proxyMode 默认 pac，非法值归一化为 pac', () => {
+  assert.equal(T.mergeRuntimeSettings().proxyMode, 'pac');
+  assert.equal(T.mergeRuntimeSettings({ proxyMode: 'global' }).proxyMode, 'global');
+  assert.equal(T.mergeRuntimeSettings({ proxyMode: undefined }).proxyMode, 'pac');
+});
+
 console.log(`\n运行层测试：${pass} 通过 / ${fail} 失败`);
 if (fail) {
   for (const [name, e] of failures) console.error(`  ✗ ${name}: ${e.stack ?? e}`);

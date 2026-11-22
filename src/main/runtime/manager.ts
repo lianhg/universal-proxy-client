@@ -22,9 +22,10 @@ import {
 } from '../../core/runtime/types.js';
 import { buildRuntimeConfig } from '../../core/runtime/config-builder.js';
 import {
-  applySystemProxyScript, manualProxyHint, parseWindowsSnapshot,
+  applySystemPacScript, applySystemProxyScript, buildPacScript, manualProxyHint, parseWindowsSnapshot,
   readSystemProxyScript, restoreSystemProxyScript, systemProxySupported,
 } from '../../core/runtime/system-proxy.js';
+import { CN_DIRECT_SUFFIXES } from '../../core/runtime/rules.js';
 import { ensureRuntimeDirs, runtimeDirOf, scanBinaries } from './binaries.js';
 import { tcpProbe } from './net-probe.js';
 import { TelemetryCollector } from './telemetry.js';
@@ -388,12 +389,12 @@ export class RuntimeManager {
         // 但前面已写的项不会自动回滚。只有置位 proxyDirty，catch→stopInternal 才会真正恢复。
         this.proxyDirty = true;
         this.emitLog('info', 'system', `已保存原始系统代理快照：ProxyEnable=${this.snapshot.proxyEnable ?? '未设置'} / ${this.snapshot.proxyServer ?? '未设置'}`);
-        const apply = applySystemProxyScript(process.platform, server);
-        if (!apply) throw new Error('当前平台不支持自动写入系统代理');
-        await this.runPS(apply.script, 'apply');
+        const appliedMode = await this.applySystemProxyWithMode(settings, server);
         this.status.systemProxy = {
           applied: true, server, snapshot: this.snapshot, restored: false,
-          message: `系统代理已指向 ${server}（原始设置已保存，断开时恢复）`,
+          message: appliedMode === 'pac'
+            ? `PAC 智能分流已启用：国内域名/私网直连，其余流量走 ${server}（客户端关闭不影响国内访问）`
+            : `系统代理已指向 ${server}（原始设置已保存，断开时恢复）`,
         };
         this.emitLog('info', 'system', this.status.systemProxy.message);
       } else if (isTun) {
@@ -864,13 +865,12 @@ export class RuntimeManager {
 
       // ② 先把系统代理改指向候选（候选已健康，此刻两个内核都可用）；失败就只清候选
       if (candidateSettings.mode === 'system-proxy' && this.status.systemProxy?.applied) {
-        const apply = applySystemProxyScript(process.platform, newServer);
-        if (apply) {
-          await this.runPS(apply.script, 'apply');
-          this.status.systemProxy.server = newServer;
-          this.status.systemProxy.message = `系统代理已改指向 ${newServer}（并行切换）`;
-          this.emitLog('info', 'system', this.status.systemProxy.message);
-        }
+        const appliedMode = await this.applySystemProxyWithMode(candidateSettings, newServer);
+        this.status.systemProxy.server = newServer;
+        this.status.systemProxy.message = appliedMode === 'pac'
+          ? `PAC 智能分流已改指向 ${newServer}（并行切换）`
+          : `系统代理已改指向 ${newServer}（并行切换）`;
+        this.emitLog('info', 'system', this.status.systemProxy.message);
       }
 
       // ③ 扶正：只改内存状态与落盘；网络此时已由候选内核接管，异常也只记告警、绝不回滚
@@ -936,11 +936,10 @@ export class RuntimeManager {
       if (oldLaunch) this.currentLaunch = oldLaunch;
       // 若系统代理已被改指向候选，必须改回去（候选马上被杀，否则用户会断网）
       if (oldSystemProxy.applied && oldSystemProxy.server && proxyChanged) {
-        const restore = applySystemProxyScript(process.platform, oldSystemProxy.server);
-        if (restore) {
-          try { await this.runPS(restore.script, 'apply'); } catch (e4) {
-            this.emitLog('error', 'system', `[切换] 系统代理回指 ${oldSystemProxy.server} 失败：${e4 instanceof Error ? e4.message : String(e4)}`);
-          }
+        try {
+          await this.applySystemProxyWithMode(oldSettings, oldSystemProxy.server);
+        } catch (e4) {
+          this.emitLog('error', 'system', `[切换] 系统代理回指 ${oldSystemProxy.server} 失败：${e4 instanceof Error ? e4.message : String(e4)}`);
         }
       }
       this.emitLog('error', 'runtime', `切换失败但当前连接未受影响：${msg}`);
@@ -954,6 +953,28 @@ export class RuntimeManager {
   async stop(): Promise<RuntimeResult> {
     await this.stopInternal(null);
     return { ok: true, status: this.getStatus() };
+  }
+
+  /**
+   * 按设置的 proxyMode 应用系统代理（全局 / PAC 智能分流）。
+   * PAC 模式：把生成的脚本写进 userData/pac.js，注册表 AutoConfigURL 指向它——
+   * 国内域名与私网由浏览器直连，客户端关闭不影响国内网站和网盘访问。
+   */
+  private async applySystemProxyWithMode(settings: RuntimeSettings, server: string): Promise<'pac' | 'global'> {
+    if ((settings.proxyMode ?? 'pac') === 'pac') {
+      const pacPath = path.join(this.userData, 'pac.js');
+      const suffixes = CN_DIRECT_SUFFIXES.map(d => d.payload);
+      fs.writeFileSync(pacPath, buildPacScript(server, suffixes), 'utf8');
+      const pacUrl = 'file:///' + encodeURI(pacPath.replace(/\\/g, '/'));
+      const apply = applySystemPacScript(process.platform, pacUrl);
+      if (!apply) throw new Error('当前平台不支持自动写入 PAC 系统代理');
+      await this.runPS(apply.script, 'apply');
+      return 'pac';
+    }
+    const apply = applySystemProxyScript(process.platform, server);
+    if (!apply) throw new Error('当前平台不支持自动写入系统代理');
+    await this.runPS(apply.script, 'apply');
+    return 'global';
   }
 
   private async restoreProxy(): Promise<void> {

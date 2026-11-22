@@ -56,6 +56,20 @@ async function setMode(key: RuntimeMode) {
   if (!r.ok) notice.value = r.error ?? '切换失败'
 }
 
+/** 系统代理方式：立即持久化；连接中时需重连一次才应用到注册表 */
+const proxyModeNotice = ref('')
+async function setProxyMode(m: 'pac' | 'global') {
+  proxyModeNotice.value = ''
+  const r = await store.updateRuntimeSettings({ proxyMode: m })
+  if (r.ok) {
+    proxyModeNotice.value = st.value.node
+      ? `已保存为${m === 'pac' ? ' PAC 智能分流' : '全局代理'}，重连一次后生效`
+      : `已保存为${m === 'pac' ? ' PAC 智能分流' : '全局代理'}，下次连接生效`
+  } else {
+    proxyModeNotice.value = r.error ?? '保存失败'
+  }
+}
+
 async function save() {
   saving.value = true
   notice.value = ''
@@ -185,6 +199,20 @@ function levelClass(l: string) {
         </button>
       </div>
       <div class="rt-hint">切换模式需要先断开连接。系统代理改动前会保存原始快照，断开 / 程序退出时自动恢复。</div>
+      <!-- 系统代理方式：PAC 智能分流 / 全局（仅 system-proxy 模式下有意义） -->
+      <template v-if="st.mode === 'system-proxy'">
+        <div class="rt-pac-row">
+          <button class="rt-mode slim" :class="{ active: (settings.proxyMode ?? 'pac') === 'pac' }"
+                  :disabled="isBusy" @click="setProxyMode('pac')">
+            <b>PAC 智能分流（推荐）</b><span>国内域名/私网直连，客户端不开也能访问国内网站和网盘</span>
+          </button>
+          <button class="rt-mode slim" :class="{ active: settings.proxyMode === 'global' }"
+                  :disabled="isBusy" @click="setProxyMode('global')">
+            <b>全局代理</b><span>所有浏览器流量进代理端口（旧行为，客户端关闭即断网）</span>
+          </button>
+        </div>
+        <div class="rt-hint" v-if="proxyModeNotice">{{ proxyModeNotice }}</div>
+      </template>
     </div>
 
     <!-- 二进制 -->
@@ -351,6 +379,8 @@ function levelClass(l: string) {
 .rt-mode span { font-size:10px; line-height:1.5; }
 .rt-mode.active { border-color:var(--accent); background:var(--accent-dim); }
 .rt-mode:disabled { opacity:.55; cursor:not-allowed; }
+.rt-pac-row { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-top:10px; }
+.rt-mode.slim { padding:8px; }
 .rt-hint { font-size:10.5px; color:var(--text-muted); line-height:1.7; margin-top:8px; }
 .rt-bin { display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid var(--divider); font-size:11px; min-width:0; }
 .rt-bin b { min-width:110px; color:var(--text); }
