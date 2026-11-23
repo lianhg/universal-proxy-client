@@ -193,6 +193,9 @@ app.whenReady().then(() => {
     log(`createWindow failed: ${(err as Error)?.stack || err}`)
     throw err
   }
+  // 启动自检：上次会话若崩溃/被杀，系统代理可能残留在指向死端口的内核端口上
+  // （表现为「网络异常 / 不开客户端就没网」）。检测到即自动清理并记录日志。
+  void runtime.cleanupStaleProxy().then(msg => { if (msg) log(msg) })
 })
 
 let quitting = false

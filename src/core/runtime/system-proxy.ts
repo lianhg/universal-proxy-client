@@ -191,3 +191,45 @@ Write-Output 'OK'
 `.trim(),
   };
 }
+
+/* ───────────────────── 启动自检：清理残留死代理 ───────────────────── */
+
+/**
+ * 解析 Windows ProxyServer 值，判断是否指向本机回环端口。
+ * 支持两种形态：`127.0.0.1:21812` 与逐协议分号形式 `http=127.0.0.1:21812;https=...`。
+ * 返回端口；无法解析 / 混入了非回环地址（可能是用户的其他代理软件）→ null，不动它。
+ */
+export function parseLoopbackProxyPort(value: string | null | undefined): number | null {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const entries = text.includes('=')
+    ? text.split(';').map(s => s.includes('=') ? s.slice(s.indexOf('=') + 1) : s)
+    : [text];
+  let port: number | null = null;
+  for (const raw of entries) {
+    const item = raw.trim();
+    if (!item) continue;
+    const m = /^(localhost|\[::1\]|(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::ffff:127\.\d{1,3}\.\d{1,3}\.\d{3}\])):(\d{2,5})$/i.exec(item);
+    if (!m) return null; // 任何一项不是回环代理就不清理，避免误伤其他软件
+    port = Number(m[2]);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  }
+  return port;
+}
+
+/** 清理脚本：关闭全局代理开关并清掉代理地址（AutoConfigURL 的 PAC 兜底 DIRECT 不断网，不在此处理） */
+export function clearSystemProxyScript(platform: string): ProxyScript | null {
+  if (!platform.startsWith('win')) return null;
+  return {
+    platform,
+    description: '清理指向死端口的残留系统代理',
+    script: `
+$ErrorActionPreference = 'Stop'
+$p = '${REG_PATH}'
+Set-ItemProperty -Path $p -Name ProxyEnable -Value 0 -Type DWord
+Remove-ItemProperty -Path $p -Name ProxyServer -ErrorAction SilentlyContinue
+${REFRESH}
+Write-Output 'OK'
+`.trim(),
+  };
+}

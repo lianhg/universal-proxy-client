@@ -22,8 +22,8 @@ import {
 } from '../../core/runtime/types.js';
 import { buildRuntimeConfig } from '../../core/runtime/config-builder.js';
 import {
-  applySystemPacScript, applySystemProxyScript, buildPacScript, manualProxyHint, parseWindowsSnapshot,
-  readSystemProxyScript, restoreSystemProxyScript, systemProxySupported,
+  applySystemPacScript, applySystemProxyScript, buildPacScript, clearSystemProxyScript, manualProxyHint,
+  parseLoopbackProxyPort, parseWindowsSnapshot, readSystemProxyScript, restoreSystemProxyScript, systemProxySupported,
 } from '../../core/runtime/system-proxy.js';
 import { CN_DIRECT_SUFFIXES } from '../../core/runtime/rules.js';
 import { ensureRuntimeDirs, runtimeDirOf, scanBinaries } from './binaries.js';
@@ -953,6 +953,44 @@ export class RuntimeManager {
   async stop(): Promise<RuntimeResult> {
     await this.stopInternal(null);
     return { ok: true, status: this.getStatus() };
+  }
+
+  /**
+   * 启动自检：上次会话可能崩溃 / 被强杀，没来得及恢复系统代理——注册表残留
+   * 「ProxyEnable=1 → 127.0.0.1:内核端口」，而内核已不在，浏览器所有流量被塞进
+   * 死端口，表现为「网络异常 / 不开客户端就没网」。
+   * 仅当代理指向本机回环且该端口无人监听（死端口）时才自动关闭全局代理恢复直连；
+   * 端口活着（可能内核还在跑，或用户的其他代理软件）与 PAC（AutoConfigURL）一律不动。
+   * 返回给用户的提示文案，无残留时返回 null。
+   */
+  async cleanupStaleProxy(): Promise<string | null> {
+    if (!systemProxySupported(process.platform)) return null;
+    try {
+      const read = readSystemProxyScript(process.platform);
+      if (!read) return null;
+      const raw = await this.runPS(read.script, 'read');
+      const snap = parseWindowsSnapshot(raw, process.platform);
+      if (snap.proxyEnable !== 1) return null;
+      if (snap.autoConfigUrl) return null; // PAC 模式兜底 DIRECT 不会断网，不动
+      const port = parseLoopbackProxyPort(snap.proxyServer);
+      if (!port) return null; // 非回环（其他代理软件）或解析不出，不动
+      const alive = await new Promise<boolean>(resolve => {
+        const sock = net.createConnection({ host: '127.0.0.1', port });
+        sock.once('connect', () => { sock.destroy(); resolve(true); });
+        sock.once('error', () => resolve(false));
+        sock.setTimeout(800, () => { sock.destroy(); resolve(false); });
+      });
+      if (alive) return null;
+      const clear = clearSystemProxyScript(process.platform);
+      if (!clear) return null;
+      await this.runPS(clear.script, 'apply');
+      const msg = `启动自检：发现残留系统代理指向本机死端口 127.0.0.1:${port}（内核未运行），已自动关闭以恢复网络。需要代理时在客户端里连接即可。`;
+      this.emitLog('warn', 'system', msg);
+      return msg;
+    } catch (e) {
+      this.emitLog('warn', 'system', `启动自检系统代理未完成：${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
   }
 
   /**

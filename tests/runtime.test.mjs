@@ -313,6 +313,24 @@ t('proxyMode 默认 pac，非法值归一化为 pac', () => {
   assert.equal(T.mergeRuntimeSettings({ proxyMode: undefined }).proxyMode, 'pac');
 });
 
+t('parseLoopbackProxyPort：回环代理识别端口，非回环/分号混入不清理', () => {
+  assert.equal(SP.parseLoopbackProxyPort('127.0.0.1:21812'), 21812);
+  assert.equal(SP.parseLoopbackProxyPort('localhost:8080'), 8080);
+  assert.equal(SP.parseLoopbackProxyPort('http=127.0.0.1:21812;https=127.0.0.1:21812'), 21812);
+  assert.equal(SP.parseLoopbackProxyPort('192.168.1.5:21812'), null, '非回环地址不能清理（可能是其他代理软件）');
+  assert.equal(SP.parseLoopbackProxyPort('http=127.0.0.1:21812;https=10.0.0.1:21812'), null, '混合形式含非回环项不清理');
+  assert.equal(SP.parseLoopbackProxyPort(''), null);
+  assert.equal(SP.parseLoopbackProxyPort(null), null);
+  assert.equal(SP.parseLoopbackProxyPort('127.0.0.1'), null, '无端口不算');
+});
+t('clearSystemProxyScript：关闭全局开关 + 清 ProxyServer，不碰 AutoConfigURL', () => {
+  const s2 = SP.clearSystemProxyScript('win32');
+  assert.ok(s2.script.includes('ProxyEnable -Value 0'));
+  assert.ok(s2.script.includes('Remove-ItemProperty -Path $p -Name ProxyServer'));
+  assert.ok(!s2.script.includes('AutoConfigURL'), 'PAC 残留兜底 DIRECT 不断网，不该动');
+  assert.equal(SP.clearSystemProxyScript('darwin'), null);
+});
+
 console.log(`\n运行层测试：${pass} 通过 / ${fail} 失败`);
 if (fail) {
   for (const [name, e] of failures) console.error(`  ✗ ${name}: ${e.stack ?? e}`);
