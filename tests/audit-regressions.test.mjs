@@ -156,5 +156,15 @@ t('hygiene 与 UI 测试都进 npm test 链', () => {
   assert.match(uiSmoke, /dist["']?, ["']?index\.html/, 'UI 测试未校验 dist 产物存在');
 });
 
+t('连接失败自动诊断死节点：拉订阅对比下线即移除并指引', () => {
+  assert.match(store, /function diagnoseStaleNode/, '无死节点诊断函数');
+  assert.match(store, /staleDiagnosisAt/, '无 10 分钟节流缓存');
+  assert.match(store, /subscription:(.+)/, '只处理订阅来源节点');
+  const body = store.slice(store.indexOf('function diagnoseStaleNode'));
+  assert.match(body, /nodes\.value\.filter\(n => n\.id !== node\.id\)/, '下线节点未从列表移除');
+  assert.match(body, /该节点已被订阅/, '无下线提示文案');
+  assert.match(store, /void diagnoseStaleNode\(node\)/, 'connect 失败分支未挂诊断');
+});
+
 console.log(`\n===== 结果：${pass} 通过 / ${fail} 失败 =====`);
 if (fail) { for (const [n, e] of failures) console.error(`✗ ${n}\n  ${e.message}`); process.exit(1); }

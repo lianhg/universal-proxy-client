@@ -326,6 +326,13 @@ export const useAppStore = defineStore('app', () => {
         log('error', '[runtime]', `连接失败：${r.error ?? '未知原因'}`)
         for (const b of r.blockers ?? []) log('error', '[runtime/blocker]', b)
         lastRuntimeError.value = { title: '连接失败', message: r.error ?? '未知原因', at: Date.now() }
+        void diagnoseStaleNode(node).then(hint => {
+          if (!hint) return
+          log('warn', '[runtime]', hint)
+          if (lastRuntimeError.value?.title === '连接失败') {
+            lastRuntimeError.value = { title: '连接失败', message: `${lastRuntimeError.value.message}（${hint}）`, at: Date.now() }
+          }
+        })
       }
       await refreshRuntime()
       return r.ok
@@ -336,6 +343,36 @@ export const useAppStore = defineStore('app', () => {
       lastRuntimeError.value = { title: '连接失败', message, at: Date.now() }
       return false
     } finally { runtimeBusy.value = false }
+  }
+
+  /**
+   * 连接失败后的死节点诊断。订阅站会频繁更换节点域名（防封锁），客户端里存的
+   * 存量节点（旧域名）服务端可能早已弃用——用户只看到笼统的「连接失败」，
+   * 不知道该去更新订阅。这里自动拉一次对应订阅做对比：
+   *   server:port 已不在最新订阅 → 判定节点已下线，明确指引更新订阅换新节点；
+   *   仍在 → 不打扰（多半是临时故障 / IP 被墙，提示已在别处）。
+   * 10 分钟内同一节点不重复拉订阅，避免失败重连时反复打订阅站。
+   */
+  const staleDiagnosisAt = new Map<string, number>()
+  async function diagnoseStaleNode(node: UnifiedNode): Promise<string | null> {
+    const m = /^subscription:(.+)$/.exec(node.source ?? '')
+    if (!m) return null // 手动导入 / 扫码节点没有订阅可对比，跳过
+    const sub = subscriptions.value.find(s => s.url === m[1])
+    if (!sub) return null
+    const last = staleDiagnosisAt.get(node.id)
+    if (last && Date.now() - last < 10 * 60 * 1000) return null
+    staleDiagnosisAt.set(node.id, Date.now())
+    const r = await updateSubscription(sub, false)
+    if (!r.ok || !('report' in r)) return null
+    const servers = new Set(r.report.nodes.map(n => `${n.server}:${n.port}`))
+    if (!servers.has(`${node.server}:${node.port}`)) {
+      // 下线节点从列表移除：订阅新旧节点常常同名（只是域名换了），留着旧的重连
+      // 时极易又点到死节点上，表现为「更新了订阅还是不行」。
+      nodes.value = nodes.value.filter(n => n.id !== node.id)
+      log('info', '[subscription]', `已移除下线节点「${node.name}」（${node.server}:${node.port}），不在最新订阅中`)
+      return `该节点已被订阅「${sub.name}」下线（服务端域名已更换），已从列表移除，请连接订阅里的新节点`
+    }
+    return null
   }
 
   /**
