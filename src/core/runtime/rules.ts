@@ -96,6 +96,8 @@ export const CN_DIRECT_SUFFIXES: ReadonlyArray<{ payload: string; comment: strin
   { payload: '189.cn', comment: '天翼云盘' },
   { payload: 'lanzn.com', comment: '蓝奏云' },
   { payload: 'xunlei.com', comment: '迅雷' },
+  // 订阅/节点分享站：本地直连可达，代理出口 IP 被其 WAF 风控（TLS 握手直接断），必须直连
+  { payload: 'freedidi.com', comment: 'freedidi 订阅站' },
 ];
 
 /** 1.1.x 的默认规则集（仅 3 条）；升级后用于识别「用户没自定义过规则」从而平滑迁移 */
