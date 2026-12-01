@@ -67,6 +67,9 @@ export function startPacHttpServer(initialScript: string, preferredPort = PAC_HT
       srv.listen(port, '127.0.0.1', () => {
         srv.removeAllListeners('error');
         server = srv;
+        // unref：PAC 服务不阻止进程退出（生产里 Electron 有其他常驻句柄；
+        // 测试环境没有，不 unref 会让整个测试套件挂起直到超时）
+        srv.unref();
         const real = (srv.address() as AddressInfo).port;
         resolve({ port: real, url: urlOf(real) });
       });

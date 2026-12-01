@@ -26,8 +26,9 @@ import {
   parseLoopbackProxyPort, parseWindowsSnapshot, readSystemProxyScript, restoreSystemProxyScript, systemProxySupported,
 } from '../../core/runtime/system-proxy.js';
 import { CN_DIRECT_SUFFIXES } from '../../core/runtime/rules.js';
-import { ensureRuntimeDirs, runtimeDirOf, scanBinaries } from './binaries.js';
+import { ensureRuntimeDirs, binDirOf, runtimeDirOf, scanBinaries } from './binaries.js';
 import { startPacHttpServer } from './pac-server.js';
+import { ensureXrayGeoFiles } from './geo-files.js';
 import { tcpProbe } from './net-probe.js';
 import { TelemetryCollector } from './telemetry.js';
 import type { ProbeReport, TelemetrySnapshot } from '../../core/runtime/telemetry.js';
@@ -41,6 +42,8 @@ interface Options {
   userData: string;
   projectRoot: string;
   send: RuntimeEventSender;
+  /** 生产端置 true：Xray 连接前允许按需下载缺失的 geo 资源；缺省只探测（测试零网络依赖） */
+  downloadXrayGeo?: boolean;
 }
 
 /** 查某个端口被哪个进程占着（Windows 用 netstat+tasklist，其他平台尽力而为，失败返回空串） */
@@ -94,6 +97,7 @@ export class RuntimeManager {
   private readonly userData: string;
   private readonly projectRoot: string;
   private readonly send: RuntimeEventSender;
+  private readonly downloadXrayGeo: boolean;
   private settings: RuntimeSettings;
   private status: RuntimeStatus;
   private proc: ChildProcess | null = null;
@@ -135,6 +139,7 @@ export class RuntimeManager {
     this.userData = opts.userData;
     this.projectRoot = opts.projectRoot;
     this.send = opts.send;
+    this.downloadXrayGeo = opts.downloadXrayGeo === true;
     this.settings = this.readSettings();
     this.status = emptyStatus(this.settings);
     ensureRuntimeDirs(this.userData);
@@ -333,7 +338,7 @@ export class RuntimeManager {
         blockers.push('没有可用的节点：请先在「配置导入」或「节点管理」里导入并确认一个节点');
       }
       const built = node?.server
-        ? buildRuntimeConfig(node, kernel, settings, req.peers ?? [], req.routing)
+        ? buildRuntimeConfig(node, kernel, settings, req.peers ?? [], req.routing, await this.resolveXrayGeo(kernel))
         : null;
       if (built) {
         blockers.push(...built.blockers);
@@ -553,7 +558,7 @@ export class RuntimeManager {
 
     const args = KERNEL_BIN_NAMES[kernel].runArgs(configPath, dir);
     this.emitLog('info', 'runtime', `[候选] 独立端口验证：${path.basename(binaryPath)} ${args.join(' ')}`);
-    const child = spawn(binaryPath, args, { cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(binaryPath, args, { cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: this.kernelSpawnEnv(kernel) });
     let earlyOutput = '';
     const onData = (buf: Buffer) => {
       const text = buf.toString('utf8');
@@ -638,7 +643,7 @@ export class RuntimeManager {
     this.emitLog('info', 'runtime', `启动命令：${binaryPath} ${args.join(' ')}`);
     this.setState('starting', input.message);
     const child = spawn(binaryPath, args, {
-      cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: this.kernelSpawnEnv(kernel),
     });
     this.proc = child;
     let earlyOutput = '';
@@ -825,7 +830,7 @@ export class RuntimeManager {
       let built: ReturnType<typeof buildRuntimeConfig>;
       try {
         if (!node?.server) throw new Error('目标节点无效：缺少服务器地址');
-        built = buildRuntimeConfig(node, kernel, candidateSettings, compatiblePeers, req.routing);
+        built = buildRuntimeConfig(node, kernel, candidateSettings, compatiblePeers, req.routing, await this.resolveXrayGeo(kernel));
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         return { ok: false, status: this.getStatus(), error: `切换被拒绝：${msg}（当前连接未受影响）` };
@@ -992,6 +997,27 @@ export class RuntimeManager {
       this.emitLog('warn', 'system', `启动自检系统代理未完成：${e instanceof Error ? e.message : String(e)}`);
       return null;
     }
+  }
+
+  private async resolveXrayGeo(kernel: KernelType): Promise<{ xrayGeo?: { geosite?: boolean; geoip?: boolean } } | undefined> {
+    if (kernel !== 'xray') return undefined;
+    const binDir = binDirOf(this.userData);
+    const status = await ensureXrayGeoFiles(binDir, { download: this.downloadXrayGeo });
+    if (status.downloaded.length) {
+      this.emitLog('info', 'runtime', `已下载 Xray geo 数据：${status.downloaded.join('、')}（内核层国内全量直连就绪）`);
+    }
+    if (status.geosite && status.geoip) {
+      this.emitLog('info', 'runtime', 'Xray geo 资源就绪：将自动追加 geosite:cn / geoip:cn 国内全量直连');
+    } else {
+      this.emitLog('warn', 'runtime', `Xray geo 数据不完整（geosite=${status.geosite} geoip=${status.geoip}），本次沿用域名白名单分流，不影响连接`);
+    }
+    return { xrayGeo: { geosite: status.geosite, geoip: status.geoip } };
+  }
+
+  /** 内核启动环境变量：Xray 通过 XRAY_LOCATION_ASSET 固定 geo 资源目录（用户自定义内核路径时也能找到 geo 文件） */
+  private kernelSpawnEnv(kernel: KernelType): NodeJS.ProcessEnv | undefined {
+    if (kernel !== 'xray') return undefined;
+    return { ...process.env, XRAY_LOCATION_ASSET: binDirOf(this.userData) };
   }
 
   /**

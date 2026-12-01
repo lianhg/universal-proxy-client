@@ -105,6 +105,7 @@ const runtime = new RuntimeManager({
   userData: app.getPath('userData'),
   projectRoot: app.getAppPath(),
   send: (channel, payload) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload) },
+  downloadXrayGeo: true,
 })
 
 /**

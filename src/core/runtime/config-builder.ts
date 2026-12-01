@@ -104,6 +104,7 @@ export function buildRuntimeConfig(
   settings: RuntimeSettings,
   peers: UnifiedNode[] = [],
   routing?: RoutingConfig,
+  opts?: { xrayGeo?: { geosite?: boolean; geoip?: boolean } },
 ): RuntimeConfigResult {
   const issues: ParseIssue[] = [];
   const blockers: string[] = [];
@@ -167,7 +168,7 @@ export function buildRuntimeConfig(
 
   /* 用户自定义路由规则：任何无法下发的规则都阻断启动，绝不「忽略几条照常连」 */
   const routingCfg = routing ? cloneRoutingConfig(routing) : null;
-  const routingBuild = routingCfg ? buildRoutingForKernel(routingCfg, kernel, node.name) : null;
+  const routingBuild = routingCfg ? buildRoutingForKernel(routingCfg, kernel, node.name, opts) : null;
   if (routingCfg && routingBuild) {
     issues.push(...routingBuild.issues);
     const invalid = validateRouting(routingCfg);

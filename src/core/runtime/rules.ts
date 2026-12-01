@@ -32,7 +32,7 @@ export interface RoutingConfig {
   bypassLan: boolean;
   dnsEnabled: boolean;
   dnsServers: string[];
-  /** Mihomo 下发时自动追加 GEOSITE:cn / GEOIP:cn 国内全量直连（默认开启）；Xray/sing-box 无 geo 资源，自动忽略 */
+  /** 下发时自动追加 GEOSITE:cn / GEOIP:cn 国内全量直连（默认开启）；Xray 有 geo 文件时也追加，sing-box 无 geo 资源自动忽略 */
   autoCnDirect?: boolean;
 }
 
@@ -229,8 +229,6 @@ const UNSUPPORTED: Record<KernelType, Partial<Record<RuleKind, string>>> = {
   xray: {
     'PROCESS-NAME': 'Xray routing 不支持按进程名匹配（无进程信息来源）',
     'PROCESS-PATH': 'Xray routing 不支持按进程路径匹配',
-    GEOSITE: 'Xray 的 geosite 需要 geosite.dat 规则文件，当前未随程序分发；请改用 DOMAIN-SUFFIX 或切换 Mihomo',
-    GEOIP: 'Xray 的 geoip 需要 geoip.dat 规则文件，当前未随程序分发；请改用 IP-CIDR 或切换 Mihomo',
     'SRC-PORT': 'Xray 支持 sourcePort，但转换需要逐条拆分端口段，当前未实现以避免静默丢失',
   },
   'sing-box': {
@@ -277,7 +275,13 @@ export interface RoutingBuildResult {
 }
 
 /** 按内核生成规则；任何无法表达的规则都进 skipped + issues */
-export function buildRoutingForKernel(cfg: RoutingConfig, kernel: KernelType, proxyTag = 'PROXY'): RoutingBuildResult {
+/** 按内核生成规则；任何无法表达的规则都进 skipped + issues */
+export interface RoutingBuildOptions {
+  /** Xray geo 资源可用性（由运行层 ensureXrayGeoFiles 探测/下载后传入）；缺省视为不可用，不追加 geo 规则 */
+  xrayGeo?: { geosite?: boolean; geoip?: boolean };
+}
+
+export function buildRoutingForKernel(cfg: RoutingConfig, kernel: KernelType, proxyTag = 'PROXY', opts?: RoutingBuildOptions): RoutingBuildResult {
   const issues: ParseIssue[] = [];
   const skipped: RoutingRule[] = [];
   const items: unknown[] = [];
@@ -298,6 +302,8 @@ export function buildRoutingForKernel(cfg: RoutingConfig, kernel: KernelType, pr
       if (r.kind === 'DOMAIN') rule.domain = [r.payload];
       else if (r.kind === 'DOMAIN-SUFFIX') rule.domain = [`domain:${r.payload}`];
       else if (r.kind === 'DOMAIN-KEYWORD') rule.domain = [`keyword:${r.payload}`];
+      else if (r.kind === 'GEOSITE') rule.domain = [`geosite:${r.payload.toLowerCase()}`];
+      else if (r.kind === 'GEOIP') rule.ip = [`geoip:${r.payload.toLowerCase()}`];
       else if (r.kind === 'IP-CIDR') rule.ip = [r.payload];
       else if (r.kind === 'DST-PORT') rule.port = r.payload;
       else if (r.kind === 'PROCESS-NAME' || r.kind === 'PROCESS-PATH') { /* 已在上方拦截 */ }
@@ -322,24 +328,46 @@ export function buildRoutingForKernel(cfg: RoutingConfig, kernel: KernelType, pr
     }
   }
 
-  // Mihomo 专属增强：自动追加国内全量直连（GEOSITE 域名库 + GEOIP IP 库）。
-  // 白名单只有 25 个高频站，白名单外的国内站走节点会绕路且暴露国外 IP；
-  // Mihomo 运行时会自动下载 geo 数据（geosite.dat / geoip.metadb），无需随程序分发。
+  // 内核层国内全量直连（借鉴 FlClash：分流在内核 rule 层做，系统代理只负责把流量送进来）。
+  // 白名单只有 37 个高频站，白名单外的国内站走节点会绕路且暴露国外 IP。
+  // - Mihomo：运行时自动下载 geo 数据，默认追加 GEOSITE/GEOIP cn
+  // - Xray：geoip.dat / geosite.dat 由运行层按需下载（见 main/runtime/geo-files.ts），
+  //   下载成功才追加（opts.xrayGeo 标记文件可用性），缺文件时绝不追加——内核会拒绝加载
   // 用户已手动配置过 GEOSITE/GEOIP 的 cn 规则时不重复追加，尊重手动配置。
   // 注意：必须插在第一条 MATCH 兜底之前——内核规则自上而下匹配，落在兜底之后的规则永远不生效。
-  if (kernel === 'mihomo' && cfg.autoCnDirect !== false) {
+  if (cfg.autoCnDirect !== false && (kernel === 'mihomo' || kernel === 'xray')) {
     const hasGeositeCn = active.some(r => r.kind === 'GEOSITE' && r.payload.toLowerCase() === 'cn');
     const hasGeoipCn = active.some(r => r.kind === 'GEOIP' && r.payload.toLowerCase() === 'cn');
-    if (!hasGeositeCn || !hasGeoipCn) {
-      const extra: string[] = [];
-      if (!hasGeositeCn) extra.push('GEOSITE,cn,DIRECT,自动：国内域名全量直连');
-      if (!hasGeoipCn) extra.push('GEOIP,cn,DIRECT,no-resolve,自动：国内IP全量直连');
-      const matchIdx = items.findIndex(x => typeof x === 'string' && x.startsWith('MATCH'));
-      const insertAt = matchIdx >= 0 ? matchIdx : items.length;
+    const wantGeosite = !hasGeositeCn && (kernel === 'mihomo' || opts?.xrayGeo?.geosite === true);
+    const wantGeoip = !hasGeoipCn && (kernel === 'mihomo' || opts?.xrayGeo?.geoip === true);
+    if (wantGeosite || wantGeoip) {
+      let insertAt = items.length;
+      if (kernel === 'mihomo') {
+        const matchIdx = items.findIndex(x => typeof x === 'string' && x.startsWith('MATCH'));
+        insertAt = matchIdx >= 0 ? matchIdx : items.length;
+      } else {
+        const catchAllIdx = items.findIndex(x => typeof x === 'object' && x !== null && (x as Record<string, unknown>).network === 'tcp,udp');
+        insertAt = catchAllIdx >= 0 ? catchAllIdx : items.length;
+      }
+      const extra: unknown[] = [];
+      if (wantGeosite) {
+        extra.push(kernel === 'mihomo'
+          ? 'GEOSITE,cn,DIRECT,自动：国内域名全量直连'
+          : { type: 'field', outboundTag: 'direct', domain: ['geosite:cn'] });
+      }
+      if (wantGeoip) {
+        extra.push(kernel === 'mihomo'
+          ? 'GEOIP,cn,DIRECT,no-resolve,自动：国内IP全量直连'
+          : { type: 'field', outboundTag: 'direct', ip: ['geoip:cn'] });
+      }
       items.splice(insertAt, 0, ...extra);
-      issues.push(issue('info', 'ENHANCED', '已为 Mihomo 自动追加国内全量直连（GEOSITE:cn / GEOIP:cn），白名单外的国内站也走本地网络', { kernel }));
+      issues.push(issue('info', 'ENHANCED',
+        `已为 ${kernel === 'mihomo' ? 'Mihomo' : 'Xray'} 自动追加国内全量直连（geosite:cn / geoip:cn），白名单外的国内站也走本地网络`,
+        { kernel }));
     }
   }
+
+
 
   // 收尾：保证任何内核都有一个兜底规则，否则内核的默认行为可能与用户预期不同
   const hasCatchAll = active.some(r => r.kind === 'MATCH' && !bad[r.kind]);

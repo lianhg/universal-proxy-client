@@ -140,18 +140,86 @@ t('缺少 MATCH 时补兜底规则并说明', () => {
   assert.ok(b.issues.some(i => i.code === 'DEGRADED'));
 });
 
+console.log('\n── Xray geo 全量直连（借鉴 FlClash：分流在内核 rule 层） ──');
+t('Xray 用户手动 GEOSITE/GEOIP cn 规则可下发（不再被能力矩阵拦截）', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'GEOSITE', payload: 'cn', action: 'DIRECT' }), R.createRule({ kind: 'GEOIP', payload: 'cn', action: 'DIRECT', comment: 'no-resolve' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
+  const b = R.buildRoutingForKernel(cfg, 'xray', vless.name);
+  assert.equal(b.skipped.length, 0, 'GEOSITE/GEOIP 不应被跳过');
+  assert.deepEqual(b.items[0], { type: 'field', outboundTag: 'direct', domain: ['geosite:cn'] });
+  assert.deepEqual(b.items[1], { type: 'field', outboundTag: 'direct', ip: ['geoip:cn'] });
+});
+t('Xray geo 资源就绪时自动追加，且在 MATCH 兜底之前', () => {
+  const b = R.buildRoutingForKernel(R.cloneRoutingConfig(), 'xray', vless.name, { xrayGeo: { geosite: true, geoip: true } });
+  const gsIdx = b.items.findIndex(x => Array.isArray(x.domain) && x.domain[0] === 'geosite:cn');
+  const giIdx = b.items.findIndex(x => Array.isArray(x.ip) && x.ip[0] === 'geoip:cn');
+  assert.ok(gsIdx >= 0 && giIdx >= 0, '应追加 geosite:cn / geoip:cn 两条直连');
+  const catchAllIdx = b.items.findIndex(x => x.network === 'tcp,udp');
+  assert.ok(catchAllIdx > gsIdx && catchAllIdx > giIdx, 'geo 规则必须插在全量兜底之前');
+});
+t('Xray 无 geo 资源（opts 缺省或标记 false）时不追加，回落白名单分流', () => {
+  const none = R.buildRoutingForKernel(R.cloneRoutingConfig(), 'xray', vless.name);
+  assert.equal(none.items.some(x => JSON.stringify(x).includes('geosite:')), false, '缺省不追加');
+  const half = R.buildRoutingForKernel(R.cloneRoutingConfig(), 'xray', vless.name, { xrayGeo: { geosite: true, geoip: false } });
+  assert.equal(half.items.some(x => Array.isArray(x.domain) && x.domain[0] === 'geosite:cn'), true, 'geosite 可用则追加');
+  assert.equal(half.items.some(x => Array.isArray(x.ip) && x.ip[0] === 'geoip:cn'), false, 'geoip 不可用则跳过');
+});
+t('Xray 用户已配 cn 规则时，geo 就绪也不重复追加', () => {
+  const manual = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'GEOSITE', payload: 'cn', action: 'DIRECT' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
+  const b = R.buildRoutingForKernel(manual, 'xray', vless.name, { xrayGeo: { geosite: true, geoip: true } });
+  assert.equal(b.items.filter(x => Array.isArray(x.domain) && x.domain[0] === 'geosite:cn').length, 1, '不重复追加 geosite:cn');
+  assert.equal(b.items.some(x => Array.isArray(x.ip) && x.ip[0] === 'geoip:cn'), true, 'GEOIP 未手动配置仍会追加');
+});
+t('Xray DOMAIN-SUFFIX 转成 domain: 前缀', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'google.com', action: 'PROXY' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
+  const b = R.buildRoutingForKernel(cfg, 'xray', vless.name);
+  assert.deepEqual(b.items[0].domain, ['domain:google.com']);
+});
+t('sing-box DOMAIN-SUFFIX 转成 domain_suffix', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'google.com', action: 'DIRECT' })] });
+  const b = R.buildRoutingForKernel(cfg, 'sing-box', vless.name);
+  assert.deepEqual(b.items[0].domain_suffix, ['google.com']);
+  assert.equal(b.items[0].outbound, 'direct');
+});
+t('Mihomo 输出 Clash 规则字符串，REJECT 可用', () => {
+  const cfg = R.cloneRoutingConfig({ autoCnDirect: false, rules: [R.createRule({ kind: 'DOMAIN', payload: 'ads.example', action: 'REJECT' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
+  const b = R.buildRoutingForKernel(cfg, 'mihomo', vless.name);
+  assert.equal(b.items[0], 'DOMAIN,ads.example,REJECT');
+  assert.equal(b.items[1], 'MATCH,PROXY');
+});
+t('PROXY 指向真实节点 tag，不指向不存在的 "proxy"', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
+  const x = R.buildRoutingForKernel(cfg, 'xray', vless.name);
+  const s = R.buildRoutingForKernel(cfg, 'sing-box', vless.name);
+  assert.equal(x.items[0].outboundTag, vless.name);
+  assert.equal(s.items[0].outbound, vless.name);
+});
+t('REJECT 指向已有的 block 出站', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'MATCH', action: 'REJECT' })] });
+  assert.equal(R.buildRoutingForKernel(cfg, 'xray', vless.name).items[0].outboundTag, 'block');
+  assert.equal(R.buildRoutingForKernel(cfg, 'sing-box', vless.name).items[0].outbound, 'block');
+});
+t('缺少 MATCH 时补兜底规则并说明', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'DOMAIN', payload: 'a.com', action: 'DIRECT' })], defaultAction: 'PROXY' });
+  const b = R.buildRoutingForKernel(cfg, 'mihomo', vless.name);
+  assert.equal(b.items.at(-1), 'MATCH,PROXY');
+  assert.ok(b.issues.some(i => i.code === 'DEGRADED'));
+});
+
 console.log('\n── 不支持规则绝不静默丢失 ──');
-t('Xray 的 PROCESS-NAME / GEOSITE 进 skipped 并附具体原因', () => {
+t('Xray 的 PROCESS-NAME 进 skipped 并附具体原因（GEOSITE/GEOIP v1.7.3 起已支持）', () => {
   const cfg = R.cloneRoutingConfig({ rules: [
     R.createRule({ kind: 'PROCESS-NAME', payload: 'chrome.exe', action: 'DIRECT' }),
     R.createRule({ kind: 'GEOSITE', payload: 'cn', action: 'DIRECT' }),
     R.createRule({ kind: 'MATCH', action: 'PROXY' }),
   ] });
   const b = R.buildRoutingForKernel(cfg, 'xray', vless.name);
-  assert.equal(b.skipped.length, 2);
-  assert.equal(b.issues.filter(i => i.code === 'KERNEL_LIMIT').length, 2);
-  assert.match(b.issues[0].message, /geosite.dat|进程名/);
+  assert.equal(b.skipped.length, 1, '只有 PROCESS-NAME 被跳过，GEOSITE 已支持');
+  assert.equal(b.issues.filter(i => i.code === 'KERNEL_LIMIT').length, 1);
+  assert.match(b.issues[0].message, /进程名/);
+  assert.equal(b.items.length, 2, '只有 GEOSITE 与 MATCH 下发（PROCESS-NAME 被跳过）');
+  assert.deepEqual(b.items[0].domain, ['geosite:cn'], 'GEOSITE 应正常下发');
 });
+
 t('sing-box 的 SRC-PORT 被明确拒绝', () => {
   const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'SRC-PORT', payload: '1234', action: 'DIRECT' })] });
   const b = R.buildRoutingForKernel(cfg, 'sing-box', vless.name);
