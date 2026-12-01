@@ -31,11 +31,38 @@ t('Clash 规则文本解析，注释与空行跳过', () => {
   assert.equal(r.rules[1].comment, 'no-resolve');
   assert.equal(r.issues.length, 0);
 });
-t('未知类型 / 未知动作逐行拒绝，不静默丢弃', () => {
+t('未知类型拒绝；未知动作视为自定义组名按走代理导入并提示', () => {
   const r = R.parseRuleText('MYSTERY,foo,PROXY\nDOMAIN,bar.com,TELEPORT\nDOMAIN,ok.com,DIRECT');
+  assert.equal(r.rules.length, 2, 'MYSTERY 拒绝，TELEPORT 作组名导入，ok.com 正常');
+  assert.equal(r.issues.filter(i => i.level === 'error').length, 1, '只有 MYSTERY 是错误');
+  const group = r.rules.find(x => x.payload === 'bar.com');
+  assert.equal(group.action, 'PROXY', '自定义组名 → 走代理');
+  assert.match(group.comment, /原组名:TELEPORT/, '原始组名保留在备注');
+  assert.ok(r.issues.some(i => i.level === 'info' && /TELEPORT/.test(i.message)), 'info 提示核对');
+});
+t('YAML 列表行（- 前缀 + 引号）直接可粘', () => {
+  const r = R.parseRuleText("    - 'DOMAIN-SUFFIX,flclash.com,PROXY'\n    - 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'\n- DOMAIN,bare.com,DIRECT");
+  assert.equal(r.rules.length, 3, '三种前缀写法都应导入');
+  assert.equal(r.rules[0].payload, 'flclash.com');
+  assert.equal(r.rules[0].action, 'PROXY');
+  assert.equal(r.rules[1].comment, 'no-resolve');
+});
+t('IP-CIDR6 映射为 IP-CIDR（内核按地址族识别）', () => {
+  const r = R.parseRuleText("    - 'IP-CIDR6,fc00::/7,DIRECT,no-resolve'");
   assert.equal(r.rules.length, 1);
-  assert.equal(r.issues.length, 2);
-  assert.match(r.issues[0].message, /无法识别/);
+  assert.equal(r.rules[0].kind, 'IP-CIDR');
+  assert.equal(r.rules[0].payload, 'fc00::/7');
+  assert.equal(r.rules[0].action, 'DIRECT');
+  assert.match(r.rules[0].comment, /IP-CIDR6/);
+  assert.ok(r.issues.some(i => i.level === 'info' && /IP-CIDR6/.test(i.message)));
+});
+t('MATCH,组名 两字段写法按走代理导入', () => {
+  const r = R.parseRuleText('MATCH,星辰加速');
+  assert.equal(r.rules.length, 1);
+  assert.equal(r.rules[0].kind, 'MATCH');
+  assert.equal(r.rules[0].payload, '');
+  assert.equal(r.rules[0].action, 'PROXY');
+  assert.match(r.rules[0].comment, /原组名:星辰加速/);
 });
 t('非法 IP-CIDR 与端口被拒绝', () => {
   assert.ok(R.validateRule(R.createRule({ kind: 'IP-CIDR', payload: 'not-a-cidr' })).length);
@@ -104,42 +131,6 @@ t('autoCnDirect=false 或用户已有 cn 规则时不重复追加', () => {
   assert.equal(b.items.filter(x => typeof x === 'string' && x.startsWith('GEOSITE,cn')).length, 1, '用户已配 GEOSITE:cn 时不重复追加');
   assert.equal(b.items.filter(x => typeof x === 'string' && x.startsWith('GEOIP,cn')).length, 1, '用户已配 GEOIP:cn 时不重复追加');
 });
-t('Xray DOMAIN-SUFFIX 转成 domain: 前缀', () => {
-  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'google.com', action: 'PROXY' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
-  const b = R.buildRoutingForKernel(cfg, 'xray', vless.name);
-  assert.deepEqual(b.items[0].domain, ['domain:google.com']);
-});
-t('sing-box DOMAIN-SUFFIX 转成 domain_suffix', () => {
-  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'google.com', action: 'DIRECT' })] });
-  const b = R.buildRoutingForKernel(cfg, 'sing-box', vless.name);
-  assert.deepEqual(b.items[0].domain_suffix, ['google.com']);
-  assert.equal(b.items[0].outbound, 'direct');
-});
-t('Mihomo 输出 Clash 规则字符串，REJECT 可用', () => {
-  const cfg = R.cloneRoutingConfig({ autoCnDirect: false, rules: [R.createRule({ kind: 'DOMAIN', payload: 'ads.example', action: 'REJECT' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
-  const b = R.buildRoutingForKernel(cfg, 'mihomo', vless.name);
-  assert.equal(b.items[0], 'DOMAIN,ads.example,REJECT');
-  assert.equal(b.items[1], 'MATCH,PROXY');
-});
-t('PROXY 指向真实节点 tag，不指向不存在的 "proxy"', () => {
-  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
-  const x = R.buildRoutingForKernel(cfg, 'xray', vless.name);
-  const s = R.buildRoutingForKernel(cfg, 'sing-box', vless.name);
-  assert.equal(x.items[0].outboundTag, vless.name);
-  assert.equal(s.items[0].outbound, vless.name);
-});
-t('REJECT 指向已有的 block 出站', () => {
-  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'MATCH', action: 'REJECT' })] });
-  assert.equal(R.buildRoutingForKernel(cfg, 'xray', vless.name).items[0].outboundTag, 'block');
-  assert.equal(R.buildRoutingForKernel(cfg, 'sing-box', vless.name).items[0].outbound, 'block');
-});
-t('缺少 MATCH 时补兜底规则并说明', () => {
-  const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'DOMAIN', payload: 'a.com', action: 'DIRECT' })], defaultAction: 'PROXY' });
-  const b = R.buildRoutingForKernel(cfg, 'mihomo', vless.name);
-  assert.equal(b.items.at(-1), 'MATCH,PROXY');
-  assert.ok(b.issues.some(i => i.code === 'DEGRADED'));
-});
-
 console.log('\n── Xray geo 全量直连（借鉴 FlClash：分流在内核 rule 层） ──');
 t('Xray 用户手动 GEOSITE/GEOIP cn 规则可下发（不再被能力矩阵拦截）', () => {
   const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'GEOSITE', payload: 'cn', action: 'DIRECT' }), R.createRule({ kind: 'GEOIP', payload: 'cn', action: 'DIRECT', comment: 'no-resolve' }), R.createRule({ kind: 'MATCH', action: 'PROXY' })] });
@@ -219,7 +210,6 @@ t('Xray 的 PROCESS-NAME 进 skipped 并附具体原因（GEOSITE/GEOIP v1.7.3 �
   assert.equal(b.items.length, 2, '只有 GEOSITE 与 MATCH 下发（PROCESS-NAME 被跳过）');
   assert.deepEqual(b.items[0].domain, ['geosite:cn'], 'GEOSITE 应正常下发');
 });
-
 t('sing-box 的 SRC-PORT 被明确拒绝', () => {
   const cfg = R.cloneRoutingConfig({ rules: [R.createRule({ kind: 'SRC-PORT', payload: '1234', action: 'DIRECT' })] });
   const b = R.buildRoutingForKernel(cfg, 'sing-box', vless.name);

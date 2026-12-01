@@ -558,7 +558,10 @@ export class RuntimeManager {
 
     const args = KERNEL_BIN_NAMES[kernel].runArgs(configPath, dir);
     this.emitLog('info', 'runtime', `[候选] 独立端口验证：${path.basename(binaryPath)} ${args.join(' ')}`);
-    const child = spawn(binaryPath, args, { cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: this.kernelSpawnEnv(kernel) });
+    const child = spawn(binaryPath, args, {
+      cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: this.kernelSpawnEnv(kernel),
+    });
     let earlyOutput = '';
     const onData = (buf: Buffer) => {
       const text = buf.toString('utf8');
@@ -643,7 +646,8 @@ export class RuntimeManager {
     this.emitLog('info', 'runtime', `启动命令：${binaryPath} ${args.join(' ')}`);
     this.setState('starting', input.message);
     const child = spawn(binaryPath, args, {
-      cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: this.kernelSpawnEnv(kernel),
+      cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: this.kernelSpawnEnv(kernel),
     });
     this.proc = child;
     let earlyOutput = '';
@@ -999,6 +1003,11 @@ export class RuntimeManager {
     }
   }
 
+  /**
+   * Xray geo 资源可用性：探测并按需下载 geoip.dat / geosite.dat（借鉴 FlClash 的内核层全量分流）。
+   * 下载失败绝不阻断连接：返回的标记为 false 时 buildRoutingForKernel 跳过 geo 规则，回落域名白名单分流。
+   * 仅 Xray 需要（Mihomo 运行时自己下载 geo 数据）。
+   */
   private async resolveXrayGeo(kernel: KernelType): Promise<{ xrayGeo?: { geosite?: boolean; geoip?: boolean } } | undefined> {
     if (kernel !== 'xray') return undefined;
     const binDir = binDirOf(this.userData);
@@ -1022,8 +1031,10 @@ export class RuntimeManager {
 
   /**
    * 按设置的 proxyMode 应用系统代理（全局 / PAC 智能分流）。
-   * PAC 模式：把生成的脚本写进 userData/pac.js，注册表 AutoConfigURL 指向它——
-   * 国内域名与私网由浏览器直连，客户端关闭不影响国内网站和网盘访问。
+   * PAC 模式：脚本写进 userData/pac.js（供用户审计），同时由本进程的 PAC HTTP 服务
+   * （127.0.0.1:21814 起）对外提供——AutoConfigURL 指向 http:// 地址。
+   * 不能用 file:///：.NET / IE 内核系等大量消费方不加载 file 协议 PAC，
+   * 解析退化为 DIRECT，表现为「已接管但浏览器不走代理」（v1.7.1 实锤回归）。
    */
   private async applySystemProxyWithMode(settings: RuntimeSettings, server: string, routing?: unknown): Promise<'pac' | 'global'> {
     if ((settings.proxyMode ?? 'pac') === 'pac') {

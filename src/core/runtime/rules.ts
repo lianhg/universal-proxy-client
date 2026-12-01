@@ -32,7 +32,7 @@ export interface RoutingConfig {
   bypassLan: boolean;
   dnsEnabled: boolean;
   dnsServers: string[];
-  /** 下发时自动追加 GEOSITE:cn / GEOIP:cn 国内全量直连（默认开启）；Xray 有 geo 文件时也追加，sing-box 无 geo 资源自动忽略 */
+  /** Mihomo 下发时自动追加 GEOSITE:cn / GEOIP:cn 国内全量直连（默认开启）；Xray/sing-box 无 geo 资源，自动忽略 */
   autoCnDirect?: boolean;
 }
 
@@ -211,25 +211,54 @@ export function validateRouting(cfg: RoutingConfig): ParseIssue[] {
 }
 
 /**
- * 解析 Clash / Mihomo 规则文本。
+ * 解析 Clash / Mihomo 规则文本（兼容 FlClash 等导出的完整 rules 段）。
  * 无法识别的类型逐行作为 issue 返回，不静默丢弃；`no-resolve` 等选项会保留到 comment。
+ *
+ * 兼容性处理（均以 info issue 明示，绝不静默改语义）：
+ *  - YAML 列表行 `- 'DOMAIN,x,DIRECT'`：剥前缀与引号
+ *  - IP-CIDR6 → IP-CIDR（内核按地址族自动识别 IPv6）
+ *  - 第三段为自定义策略组名（非 PROXY/DIRECT/REJECT）→ 按「走代理」导入并提示核对；
+ *    本客户端无策略组，所有代理流量统一走当前节点，语义等价
+ *  - `MATCH,组名` 两字段写法同上
  */
 export function parseRuleText(text: string): { rules: RoutingRule[]; issues: ParseIssue[] } {
   const rules: RoutingRule[] = [];
   const issues: ParseIssue[] = [];
   String(text ?? '').split(/\r?\n/).forEach((raw, i) => {
-    const line = raw.trim();
+    let line = raw.trim();
     if (!line || line.startsWith('#') || line.startsWith('//')) return;
-    const parts = line.split(',').map(s => s.trim());
-    const kind = parts[0].toUpperCase() as RuleKind;
-    let payload = parts[1] ?? '';
-    let action = (parts[2] ?? '').toUpperCase() as RuleAction;
-    let extra = parts.slice(3);
-    // Clash 常见的两字段写法 `MATCH,PROXY`（MATCH 没有 payload）
-    if (kind === 'MATCH' && parts.length === 2 && RULE_ACTIONS.includes(payload.toUpperCase() as RuleAction)) {
-      action = payload.toUpperCase() as RuleAction;
-      payload = '';
-      extra = [];
+    // 兼容 YAML 列表行：`- 'DOMAIN,x,DIRECT'` / `- DOMAIN,x,DIRECT`
+    line = line.replace(/^-\s+/, '').trim();
+    const unquote = (s: string) => s.trim().replace(/^['"]+|['"]+$/g, '').trim();
+    const parts = line.split(',').map(unquote);
+    let kind = parts[0].toUpperCase() as RuleKind;
+    let payload = unquote(parts[1] ?? '');
+    let action = unquote(parts[2] ?? '').toUpperCase() as RuleAction;
+    const notes: string[] = parts.slice(3).map(unquote).filter(Boolean);
+    // Clash 常见两字段写法 `MATCH,PROXY`；`MATCH,星辰加速`（自定义组名）按走代理处理
+    if (kind === 'MATCH' && parts.length === 2) {
+      if (RULE_ACTIONS.includes(payload.toUpperCase() as RuleAction)) {
+        action = payload.toUpperCase() as RuleAction;
+        payload = '';
+        notes.length = 0;
+      } else if (payload) {
+        notes.unshift(`原组名:${payload}`);
+        action = 'PROXY';
+        payload = '';
+        issues.push(issue('info', 'ENHANCED', `第 ${i + 1} 行：自定义策略组「${parts[1]}」已按「走代理」导入（本客户端代理流量统一走当前节点），请核对该组确为代理组`));
+      }
+    }
+    // Clash legacy 的 IPv6 类型：IP-CIDR6 → IP-CIDR（内核按地址族自动识别）
+    if ((kind as string) === 'IP-CIDR6') {
+      kind = 'IP-CIDR';
+      notes.push('源自IP-CIDR6');
+      issues.push(issue('info', 'ENHANCED', `第 ${i + 1} 行：IP-CIDR6 已按 IP-CIDR 导入（内核按地址族自动识别 IPv6）`));
+    }
+    // 第三段是自定义策略组名（如「星辰加速」）：本客户端无策略组，统一按走代理导入
+    if (parts[2] && !RULE_ACTIONS.includes(action)) {
+      notes.unshift(`原组名:${parts[2]}`);
+      action = 'PROXY';
+      issues.push(issue('info', 'ENHANCED', `第 ${i + 1} 行：自定义策略组「${parts[2]}」已按「走代理」导入，请核对该组确为代理组`));
     }
     if (!RULE_KINDS.includes(kind)) {
       issues.push(issue('error', 'PARSE_ERROR', `第 ${i + 1} 行规则类型「${parts[0]}」无法识别，已拒绝导入：${line.slice(0, 120)}`, { value: line.slice(0, 200) }));
@@ -239,7 +268,7 @@ export function parseRuleText(text: string): { rules: RoutingRule[]; issues: Par
       issues.push(issue('error', 'PARSE_ERROR', `第 ${i + 1} 行动作「${parts[2] ?? '空'}」无法识别，已拒绝导入：${line.slice(0, 120)}`, { value: line.slice(0, 200) }));
       return;
     }
-    const rule = createRule({ kind, payload, action, comment: extra.join(',') });
+    const rule = createRule({ kind, payload, action, comment: notes.join(' ') });
     const errs = validateRule(rule);
     if (errs.length) {
       issues.push(issue('error', 'INVALID_VALUE', `第 ${i + 1} 行：${errs.join('；')}`, { value: line.slice(0, 200) }));
@@ -311,7 +340,6 @@ export interface RoutingBuildResult {
   applied: number;
 }
 
-/** 按内核生成规则；任何无法表达的规则都进 skipped + issues */
 /** 按内核生成规则；任何无法表达的规则都进 skipped + issues */
 export interface RoutingBuildOptions {
   /** Xray geo 资源可用性（由运行层 ensureXrayGeoFiles 探测/下载后传入）；缺省视为不可用，不追加 geo 规则 */
@@ -403,8 +431,6 @@ export function buildRoutingForKernel(cfg: RoutingConfig, kernel: KernelType, pr
         { kernel }));
     }
   }
-
-
 
   // 收尾：保证任何内核都有一个兜底规则，否则内核的默认行为可能与用户预期不同
   const hasCatchAll = active.some(r => r.kind === 'MATCH' && !bad[r.kind]);
