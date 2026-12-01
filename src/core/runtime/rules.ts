@@ -100,6 +100,41 @@ export const CN_DIRECT_SUFFIXES: ReadonlyArray<{ payload: string; comment: strin
   { payload: 'freedidi.com', comment: 'freedidi 订阅站' },
 ];
 
+/**
+ * 把用户自定义路由规则折算成 PAC 层的直连域名清单。
+ *
+ * 为什么需要：PAC 是浏览器侧第一道闸，先于内核分流。旧版 PAC 只认代码内白名单
+ * （CN_DIRECT_SUFFIXES），用户在规则面板加的 DOMAIN/DOMAIN-SUFFIX DIRECT 规则
+ * 只在内核层生效——流量已经被 PAC 判去代理端口，内核就算判直连也多绕一圈，
+ * 且代理出口被风控的站（如 freedidi）会在内核连代理前就断。此处把用户规则
+ * 同步进 PAC，做到「一处添加、双层生效」。
+ *
+ * 语义对齐内核「自上而下、先命中先生效」：
+ *  - 用户 DIRECT 域名 → 并入直连清单（PAC 直接直连，不进代理端口）
+ *  - 用户 PROXY 域名 → 从内置白名单剔除（用户显式要它走代理，优先于内置直连）
+ *  - 只认 DOMAIN / DOMAIN-SUFFIX（PAC 只能按域名匹配，GEOIP/IP-CIDR 等交由内核层）
+ *  - 停用规则不参与，避免用户关掉规则却仍在 PAC 生效
+ */
+export function pacDirectSuffixes(routing?: RoutingConfig | null): string[] {
+  const direct = new Set<string>();
+  const proxy = new Set<string>();
+  const add = (payload: string, target: Set<string>) => {
+    const v = payload.trim().toLowerCase().replace(/'/g, '');
+    if (v) target.add(v);
+  };
+  for (const r of routing?.rules ?? []) {
+    if (!r.enabled) continue;
+    if (r.kind !== 'DOMAIN' && r.kind !== 'DOMAIN-SUFFIX') continue;
+    if (r.action === 'DIRECT') add(r.payload, direct);
+    else if (r.action === 'PROXY') add(r.payload, proxy);
+  }
+  // 内置白名单打底，剔除被用户显式改走代理的域名，再并入用户直连域名
+  const out = new Set<string>();
+  for (const d of CN_DIRECT_SUFFIXES) if (!proxy.has(d.payload)) out.add(d.payload);
+  for (const d of direct) if (!proxy.has(d)) out.add(d);
+  return [...out];
+}
+
 /** 1.1.x 的默认规则集（仅 3 条）；升级后用于识别「用户没自定义过规则」从而平滑迁移 */
 const LEGACY_DEFAULT_RULES: ReadonlyArray<{ kind: RuleKind; payload: string; action: RuleAction }> = [
   { kind: 'DOMAIN-SUFFIX', payload: 'localhost', action: 'DIRECT' },

@@ -25,7 +25,7 @@ import {
   applySystemPacScript, applySystemProxyScript, buildPacScript, clearSystemProxyScript, manualProxyHint,
   parseLoopbackProxyPort, parseWindowsSnapshot, readSystemProxyScript, restoreSystemProxyScript, systemProxySupported,
 } from '../../core/runtime/system-proxy.js';
-import { CN_DIRECT_SUFFIXES } from '../../core/runtime/rules.js';
+import { pacDirectSuffixes } from '../../core/runtime/rules.js';
 import { ensureRuntimeDirs, binDirOf, runtimeDirOf, scanBinaries } from './binaries.js';
 import { startPacHttpServer } from './pac-server.js';
 import { ensureXrayGeoFiles } from './geo-files.js';
@@ -395,7 +395,7 @@ export class RuntimeManager {
         // 但前面已写的项不会自动回滚。只有置位 proxyDirty，catch→stopInternal 才会真正恢复。
         this.proxyDirty = true;
         this.emitLog('info', 'system', `已保存原始系统代理快照：ProxyEnable=${this.snapshot.proxyEnable ?? '未设置'} / ${this.snapshot.proxyServer ?? '未设置'}`);
-        const appliedMode = await this.applySystemProxyWithMode(settings, server);
+        const appliedMode = await this.applySystemProxyWithMode(settings, server, req.routing);
         this.status.systemProxy = {
           applied: true, server, snapshot: this.snapshot, restored: false,
           message: appliedMode === 'pac'
@@ -871,7 +871,7 @@ export class RuntimeManager {
 
       // ② 先把系统代理改指向候选（候选已健康，此刻两个内核都可用）；失败就只清候选
       if (candidateSettings.mode === 'system-proxy' && this.status.systemProxy?.applied) {
-        const appliedMode = await this.applySystemProxyWithMode(candidateSettings, newServer);
+        const appliedMode = await this.applySystemProxyWithMode(candidateSettings, newServer, req.routing);
         this.status.systemProxy.server = newServer;
         this.status.systemProxy.message = appliedMode === 'pac'
           ? `PAC 智能分流已改指向 ${newServer}（并行切换）`
@@ -943,7 +943,7 @@ export class RuntimeManager {
       // 若系统代理已被改指向候选，必须改回去（候选马上被杀，否则用户会断网）
       if (oldSystemProxy.applied && oldSystemProxy.server && proxyChanged) {
         try {
-          await this.applySystemProxyWithMode(oldSettings, oldSystemProxy.server);
+          await this.applySystemProxyWithMode(oldSettings, oldSystemProxy.server, oldLaunch?.routing);
         } catch (e4) {
           this.emitLog('error', 'system', `[切换] 系统代理回指 ${oldSystemProxy.server} 失败：${e4 instanceof Error ? e4.message : String(e4)}`);
         }
@@ -1025,10 +1025,12 @@ export class RuntimeManager {
    * PAC 模式：把生成的脚本写进 userData/pac.js，注册表 AutoConfigURL 指向它——
    * 国内域名与私网由浏览器直连，客户端关闭不影响国内网站和网盘访问。
    */
-  private async applySystemProxyWithMode(settings: RuntimeSettings, server: string): Promise<'pac' | 'global'> {
+  private async applySystemProxyWithMode(settings: RuntimeSettings, server: string, routing?: unknown): Promise<'pac' | 'global'> {
     if ((settings.proxyMode ?? 'pac') === 'pac') {
       const pacPath = path.join(this.userData, 'pac.js');
-      const suffixes = CN_DIRECT_SUFFIXES.map(d => d.payload);
+      // 内置白名单 + 用户规则面板里的域名类 DIRECT/PROXY，一处添加、双层生效。
+      // routing 类型在主进程边界是 unknown，这里按结构化收窄，坏数据不影响内置白名单兜底。
+      const suffixes = pacDirectSuffixes(routing as Parameters<typeof pacDirectSuffixes>[0]);
       const pacScript = buildPacScript(server, suffixes);
       fs.writeFileSync(pacPath, pacScript, 'utf8');
       const pac = await startPacHttpServer(pacScript);

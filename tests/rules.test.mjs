@@ -270,5 +270,34 @@ t('非法规则（空 payload）也会阻断并报字段名', () => {
   assert.ok(r.blockers.some(b => b.includes('校验失败')));
 });
 
+/* ── PAC 层直连清单：用户规则一处添加、双层生效 ── */
+t('pacDirectSuffixes 内置白名单打底', () => {
+  const list = R.pacDirectSuffixes();
+  assert.ok(list.includes('baidu.com'), '内置白名单必须在');
+  assert.ok(list.includes('freedidi.com'), 'freedidi 修复也在内置白名单');
+  assert.ok(list.length >= 36);
+});
+t('pacDirectSuffixes 并入用户 DOMAIN/DOMAIN-SUFFIX DIRECT 规则', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [
+    R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'mysite.com', action: 'DIRECT' }),
+    R.createRule({ kind: 'DOMAIN', payload: 'exact.example', action: 'DIRECT' }),
+    R.createRule({ kind: 'GEOIP', payload: 'cn', action: 'DIRECT' }), // PAC 不支持，应忽略
+  ] });
+  const list = R.pacDirectSuffixes(cfg);
+  assert.ok(list.includes('mysite.com'), '用户直连后缀应并入 PAC');
+  assert.ok(list.includes('exact.example'), '用户精确域名应并入 PAC');
+  assert.ok(!list.includes('cn'), 'GEOIP 不应误入 PAC 域名清单');
+});
+t('pacDirectSuffixes 用户显式 PROXY 优先于内置直连（含停用规则）', () => {
+  const cfg = R.cloneRoutingConfig({ rules: [
+    R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'baidu.com', action: 'PROXY' }),
+    R.createRule({ kind: 'DOMAIN-SUFFIX', payload: 'disabled-direct.com', action: 'DIRECT', enabled: false }),
+  ] });
+  const list = R.pacDirectSuffixes(cfg);
+  assert.ok(!list.includes('baidu.com'), '用户显式要走代理的域名应从直连清单剔除');
+  assert.ok(!list.includes('disabled-direct.com'), '停用规则不应进入 PAC');
+  assert.ok(list.includes('qq.com'), '其他内置白名单不受影响');
+});
+
 console.log(`\n===== 结果：${pass} 通过 / ${fail} 失败 =====`);
 if (fail) { for (const [n, e] of failures) console.error('  ✗ ' + n, e); process.exit(1); }

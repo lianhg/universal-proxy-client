@@ -12,6 +12,11 @@
 > **唯一真源是 `package.json` 的 `version`**，界面、窗口标题、安装器、打包产物名全部从它派生。
 > 升级请用 `npm run bump -- patch "一句话说明"`，脚本会同时改 `package.json`、重新生成 `install.ps1`、并在本文件插入条目。
 
+## [1.9.0] - 2026-12-01
+
+### 新增
+- 规则面板一处添加双层生效：PAC 层并入用户自定义 DOMAIN/DOMAIN-SUFFIX DIRECT 直连域名（用户显式 PROXY 优先），不再需要为每个新站改代码发版；内置白名单已含 freedidi.com
+
 ## [1.8.1] - 2026-12-01
 
 ### 修复
