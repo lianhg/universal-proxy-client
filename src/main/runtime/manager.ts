@@ -27,6 +27,7 @@ import {
 } from '../../core/runtime/system-proxy.js';
 import { CN_DIRECT_SUFFIXES } from '../../core/runtime/rules.js';
 import { ensureRuntimeDirs, runtimeDirOf, scanBinaries } from './binaries.js';
+import { startPacHttpServer } from './pac-server.js';
 import { tcpProbe } from './net-probe.js';
 import { TelemetryCollector } from './telemetry.js';
 import type { ProbeReport, TelemetrySnapshot } from '../../core/runtime/telemetry.js';
@@ -1002,11 +1003,13 @@ export class RuntimeManager {
     if ((settings.proxyMode ?? 'pac') === 'pac') {
       const pacPath = path.join(this.userData, 'pac.js');
       const suffixes = CN_DIRECT_SUFFIXES.map(d => d.payload);
-      fs.writeFileSync(pacPath, buildPacScript(server, suffixes), 'utf8');
-      const pacUrl = 'file:///' + encodeURI(pacPath.replace(/\\/g, '/'));
-      const apply = applySystemPacScript(process.platform, pacUrl);
+      const pacScript = buildPacScript(server, suffixes);
+      fs.writeFileSync(pacPath, pacScript, 'utf8');
+      const pac = await startPacHttpServer(pacScript);
+      const apply = applySystemPacScript(process.platform, pac.url);
       if (!apply) throw new Error('当前平台不支持自动写入 PAC 系统代理');
       await this.runPS(apply.script, 'apply');
+      this.emitLog('info', 'system', `PAC HTTP 服务就绪：${pac.url}（file:// 协议部分解析器不识别，已改为本机 HTTP 下发）`);
       return 'pac';
     }
     const apply = applySystemProxyScript(process.platform, server);
