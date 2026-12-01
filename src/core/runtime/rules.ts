@@ -86,6 +86,16 @@ export const CN_DIRECT_SUFFIXES: ReadonlyArray<{ payload: string; comment: strin
   { payload: 'xueqiu.com', comment: '雪球' },
   { payload: 'eastmoney.com', comment: '东方财富' },
   { payload: '10jqka.com.cn', comment: '同花顺' },
+  { payload: 'quark.cn', comment: '夸克网盘' },
+  { payload: 'uc.cn', comment: 'UC 夸克体系' },
+  { payload: 'weiyun.com', comment: '腾讯微云' },
+  { payload: 'alipan.com', comment: '阿里云盘' },
+  { payload: 'aliyundrive.com', comment: '阿里云盘旧域名' },
+  { payload: '123pan.com', comment: '123 云盘' },
+  { payload: '115.com', comment: '115 网盘' },
+  { payload: '189.cn', comment: '天翼云盘' },
+  { payload: 'lanzn.com', comment: '蓝奏云' },
+  { payload: 'xunlei.com', comment: '迅雷' },
 ];
 
 /** 1.1.x 的默认规则集（仅 3 条）；升级后用于识别「用户没自定义过规则」从而平滑迁移 */
